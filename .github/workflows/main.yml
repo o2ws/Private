@@ -1,0 +1,150 @@
+name: Python VPS
+
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Main Python script to run (overrides MAIN_SCRIPT variable)"
+        required: false
+        type: string
+      packages:
+        description: "Extra pip packages (space-separated, overrides PIP_PACKAGES)"
+        required: false
+        type: string
+      install_ffmpeg:
+        description: "Install ffmpeg (true/false)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: py-vps-runner
+  cancel-in-progress: true
+
+jobs:
+  run-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "**/requirements.txt"
+
+      - name: Install system packages (optional ffmpeg)
+        env:
+          INPUT_FFMPEG: ${{ github.event.inputs.install_ffmpeg }}
+          VAR_FFMPEG: ${{ vars.INSTALL_FFMPEG }}
+        run: |
+          WANT_FFMPEG="${INPUT_FFMPEG:-${VAR_FFMPEG:-true}}"
+          if [ "$WANT_FFMPEG" = "true" ] || [ "$WANT_FFMPEG" = "1" ]; then
+            echo "Installing ffmpeg..."
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          else
+            echo "Skipping ffmpeg install (INSTALL_FFMPEG=$WANT_FFMPEG)."
+          fi
+
+      - name: Install Python dependencies
+        env:
+          INPUT_PKGS: ${{ github.event.inputs.packages }}
+          VAR_PKGS: ${{ vars.PIP_PACKAGES }}
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip -q
+          if [ -f "requirements.txt" ]; then
+            echo "Installing from requirements.txt..."
+            .venv/bin/python -m pip install -r requirements.txt
+          fi
+          EXTRA_PKGS="${INPUT_PKGS:-$VAR_PKGS}"
+          if [ -n "$EXTRA_PKGS" ]; then
+            echo "Installing extra packages: $EXTRA_PKGS"
+            # shellcheck disable=SC2086
+            .venv/bin/python -m pip install $EXTRA_PKGS
+          fi
+
+      - name: Restore persistent runtime data (Actions Cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            data
+            mode_bot_data
+          key: py-vps-data-${{ github.run_id }}
+          restore-keys: |
+            py-vps-data-
+
+      - name: Run Python script (up to 346 minutes)
+        env:
+          INPUT_SCRIPT: ${{ github.event.inputs.script }}
+          VAR_SCRIPT: ${{ vars.MAIN_SCRIPT }}
+          ALL_VARS_JSON: ${{ toJSON(vars) }}
+          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
+        run: |
+          set -e
+          # Export repo variables & secrets safely and mask sensitive values in logs
+          python3 - <<'PY'
+          import json, os, re
+
+          reserved = {"MAIN_SCRIPT", "PIP_PACKAGES", "INSTALL_FFMPEG", "AUTO_RESTART"}
+          sensitive_re = re.compile(r"(TOKEN|SECRET|KEY|PASS|AUTH|COOKIE)", re.I)
+          env_lines = []
+
+          for source_name in ("ALL_VARS_JSON", "ALL_SECRETS_JSON"):
+              raw = os.environ.get(source_name, "{}")
+              try:
+                  obj = json.loads(raw) if raw else {}
+              except Exception:
+                  obj = {}
+              if not isinstance(obj, dict):
+                  continue
+              for k, v in obj.items():
+                  if not k or k in reserved or k == "github_token":
+                      continue
+                  if not isinstance(v, str):
+                      continue
+                  if sensitive_re.search(k) and v:
+                      # Split into single-line mask calls
+                      for ln in v.splitlines():
+                          if ln:
+                              print(f"::add-mask::{ln}")
+                  env_lines.append((k, v))
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              for k, v in env_lines:
+                  if "\n" not in v:
+                      f.write(f"{k}={v}\n")
+                  else:
+                      delim = "EOF_PYVPS_ENV"
+                      f.write(f"{k}<<{delim}\n{v}\n{delim}\n")
+          PY
+
+          SCRIPT="${INPUT_SCRIPT:-$VAR_SCRIPT}"
+          if [ -z "$SCRIPT" ]; then
+            SCRIPT="$(find . -maxdepth 1 -type f -name '*.py' | sort | head -n 1 | sed 's|^\./||')"
+          fi
+
+          if [ -z "$SCRIPT" ] || [ ! -f "$SCRIPT" ]; then
+            echo "❌ No Python script found to run! Upload a .py file via the Telegram bot first."
+            exit 1
+          fi
+
+          echo "🚀 Starting: $SCRIPT (max 346m before graceful stop)"
+          mkdir -p data mode_bot_data
+          set +e
+          timeout --signal=TERM --kill-after=30s 346m .venv/bin/python -u "$SCRIPT"
+          CODE=$?
+          set -e
+          if [ "$CODE" -eq 124 ]; then
+            echo "⏰ Reached 346-minute window — exiting cleanly so cache saves and auto-restart can trigger."
+            exit 0
+          fi
+          echo "Script exited with code $CODE"
+          exit "$CODE"
