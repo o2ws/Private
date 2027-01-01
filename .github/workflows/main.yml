@@ -36,8 +36,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: "**/requirements.txt"
 
       - name: Install system packages (optional ffmpeg)
         env:
@@ -85,46 +83,22 @@ jobs:
         env:
           INPUT_SCRIPT: ${{ github.event.inputs.script }}
           VAR_SCRIPT: ${{ vars.MAIN_SCRIPT }}
-          ALL_VARS_JSON: ${{ toJSON(vars) }}
-          ALL_SECRETS_JSON: ${{ toJSON(secrets) }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || vars.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID || vars.ALLOWED_USER_ID }}
+          CHANNEL_ID: ${{ vars.CHANNEL_ID }}
+          CHANNEL_URL: ${{ vars.CHANNEL_URL }}
+          BOT_BRAND_NAME: ${{ vars.BOT_BRAND_NAME }}
+          MODE_SHARED_PASSWORD: ${{ secrets.MODE_SHARED_PASSWORD || vars.MODE_SHARED_PASSWORD }}
+          DEEPSEEK_TOKEN: ${{ secrets.DEEPSEEK_TOKEN || vars.DEEPSEEK_TOKEN }}
+          API_KEY: ${{ secrets.API_KEY || vars.API_KEY }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN || vars.BOT_TOKEN }}
         run: |
           set -e
-          # Export repo variables & secrets safely and mask sensitive values in logs
-          python3 - <<'PY'
-          import json, os, re
-
-          reserved = {"MAIN_SCRIPT", "PIP_PACKAGES", "INSTALL_FFMPEG", "AUTO_RESTART"}
-          sensitive_re = re.compile(r"(TOKEN|SECRET|KEY|PASS|AUTH|COOKIE)", re.I)
-          env_lines = []
-
-          for source_name in ("ALL_VARS_JSON", "ALL_SECRETS_JSON"):
-              raw = os.environ.get(source_name, "{}")
-              try:
-                  obj = json.loads(raw) if raw else {}
-              except Exception:
-                  obj = {}
-              if not isinstance(obj, dict):
-                  continue
-              for k, v in obj.items():
-                  if not k or k in reserved or k == "github_token":
-                      continue
-                  if not isinstance(v, str):
-                      continue
-                  if sensitive_re.search(k) and v:
-                      # Split into single-line mask calls
-                      for ln in v.splitlines():
-                          if ln:
-                              print(f"::add-mask::{ln}")
-                  env_lines.append((k, v))
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              for k, v in env_lines:
-                  if "\n" not in v:
-                      f.write(f"{k}={v}\n")
-                  else:
-                      delim = "EOF_PYVPS_ENV"
-                      f.write(f"{k}<<{delim}\n{v}\n{delim}\n")
-          PY
+          if [ -n "$TELEGRAM_BOT_TOKEN" ]; then echo "::add-mask::$TELEGRAM_BOT_TOKEN"; fi
+          if [ -n "$BOT_TOKEN" ]; then echo "::add-mask::$BOT_TOKEN"; fi
+          if [ -n "$DEEPSEEK_TOKEN" ]; then echo "::add-mask::$DEEPSEEK_TOKEN"; fi
+          if [ -n "$API_KEY" ]; then echo "::add-mask::$API_KEY"; fi
+          if [ -n "$MODE_SHARED_PASSWORD" ]; then echo "::add-mask::$MODE_SHARED_PASSWORD"; fi
 
           SCRIPT="${INPUT_SCRIPT:-$VAR_SCRIPT}"
           if [ -z "$SCRIPT" ]; then
